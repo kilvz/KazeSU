@@ -77,6 +77,11 @@ endif
 endif
 endif
 
+# Stealth mode is part of KazeSU's default LKM feature set. External-module
+# builds (DDK/CI) do not see Kconfig defaults, so default it on here too.
+ifeq ($(origin CONFIG_KSU_STEALTH), undefined)
+CONFIG_KSU_STEALTH := y
+endif
 ifeq ($(CONFIG_KSU_STEALTH),y)
 kernelsu-objs += manager/stealth.o
 endif
@@ -130,6 +135,9 @@ ccflags-y += -DCONFIG_KSU_DEBUG=1
 endif
 ifeq ($(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER),y)
 ccflags-y += -DCONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=1
+endif
+ifeq ($(CONFIG_KSU_STEALTH),y)
+ccflags-y += -DCONFIG_KSU_STEALTH=1
 endif
 endif
 
