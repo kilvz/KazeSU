@@ -10,6 +10,7 @@
 #include <linux/version.h>
 #include <linux/sched/task_stack.h>
 #include <linux/compat.h>
+#include <linux/cred.h>
 
 #include "arch.h"
 #include "klog.h" // IWYU pragma: keep
@@ -19,6 +20,7 @@
 #include "hook/setuid_hook.h"
 #include "hook/syscall_hook.h"
 #include "hook/syscall_event_bridge.h"
+#include "policy/allowlist.h"
 #if defined(__riscv)
 #include "hook/riscv64/syscall_regs.h"
 #endif
@@ -93,6 +95,27 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
 #endif
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+/*
+ * sucompat redirects only reach processes that may use su. Skipping the
+ * dispatcher for other processes keeps access()/stat() on their native
+ * syscall path and avoids the extra sucompat dispatch latency that timers
+ * can observe on faccessat/newfstatat.
+ */
+static bool ksu_should_redirect_syscall(long id)
+{
+    if (!ksu_has_syscall_hook(id))
+        return false;
+
+    switch (id) {
+    case __NR_faccessat:
+    case __NR_newfstatat:
+        return READ_ONCE(ksu_su_compat_enabled) &&
+               ksu_is_allow_uid_for_current(current_uid().val);
+    default:
+        return true;
+    }
+}
+
 // sys_enter handler: redirect hooked syscalls to the dispatcher
 static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
 {
@@ -106,7 +129,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
     if (ksu_dispatcher_nr < 0)
         return;
 
-    if (ksu_has_syscall_hook(id)) {
+    if (ksu_should_redirect_syscall(id)) {
         struct pt_regs *current_regs = task_pt_regs(current);
 
 #if defined(__x86_64__)
