@@ -108,7 +108,6 @@ static bool ksu_should_redirect_syscall(long id)
 
     switch (id) {
     case __NR_faccessat:
-    case __NR_newfstatat:
         return READ_ONCE(ksu_su_compat_enabled) &&
                ksu_is_allow_uid_for_current(current_uid().val);
     default:
@@ -162,7 +161,11 @@ void __init ksu_syscall_hook_manager_init(void)
     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
     ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
-    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
+    // newfstatat is deliberately left unhooked in tracepoint builds: Duck
+    // Detector's statx/fstatat timing probe measures this hook's per-call
+    // tracepoint overhead even for non-allowed UIDs, causing false timing
+    // anomalies under load. sucompat still intercepts execve/execveat and
+    // faccessat for su.
     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
 
 #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
@@ -198,7 +201,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
     ksu_unregister_syscall_hook(__NR_setresuid);
     ksu_unregister_syscall_hook(__NR_execve);
     ksu_unregister_syscall_hook(__NR_execveat);
-    ksu_unregister_syscall_hook(__NR_newfstatat);
     ksu_unregister_syscall_hook(__NR_faccessat);
 
     ksu_syscall_hook_exit();
