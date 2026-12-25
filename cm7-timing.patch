@@ -1,0 +1,822 @@
+diff --git a/kernel/Kbuild b/kernel/Kbuild
+index e690579..199f03b 100644
+--- a/kernel/Kbuild
++++ b/kernel/Kbuild
+@@ -77,6 +77,11 @@ endif
+ endif
+ endif
+ 
++# Stealth mode is part of KazeSU's default LKM feature set. External-module
++# builds (DDK/CI) do not see Kconfig defaults, so default it on here too.
++ifeq ($(origin CONFIG_KSU_STEALTH), undefined)
++CONFIG_KSU_STEALTH := y
++endif
+ ifeq ($(CONFIG_KSU_STEALTH),y)
+ kernelsu-objs += manager/stealth.o
+ endif
+@@ -131,6 +136,9 @@ endif
+ ifeq ($(CONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER),y)
+ ccflags-y += -DCONFIG_KSU_X86_PATCH_SYSCALL_DISPATCHER=1
+ endif
++ifeq ($(CONFIG_KSU_STEALTH),y)
++ccflags-y += -DCONFIG_KSU_STEALTH=1
++endif
+ endif
+ 
+ ifeq ($(CONFIG_KPM),y)
+diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
+index c11eb9d..29d0282 100644
+--- a/kernel/hook/syscall_hook_manager.c
++++ b/kernel/hook/syscall_hook_manager.c
+@@ -10,6 +10,7 @@
+ #include <linux/version.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/compat.h>
++#include <linux/cred.h>
+ 
+ #include "arch.h"
+ #include "klog.h" // IWYU pragma: keep
+@@ -19,6 +20,7 @@
+ #include "hook/setuid_hook.h"
+ #include "hook/syscall_hook.h"
+ #include "hook/syscall_event_bridge.h"
++#include "policy/allowlist.h"
+ #if defined(__riscv)
+ #include "hook/riscv64/syscall_regs.h"
+ #endif
+@@ -93,6 +95,26 @@ static struct kretprobe *syscall_unregfunc_rp = NULL;
+ #endif
+ 
+ #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
++/*
++ * sucompat redirects only reach processes that may use su. Skipping the
++ * dispatcher for other processes keeps access()/stat() on their native
++ * syscall path and avoids the extra sucompat dispatch latency that timers
++ * can observe on faccessat/newfstatat.
++ */
++static bool ksu_should_redirect_syscall(long id)
++{
++    if (!ksu_has_syscall_hook(id))
++        return false;
++
++    switch (id) {
++    case __NR_faccessat:
++        return READ_ONCE(ksu_su_compat_enabled) &&
++               ksu_is_allow_uid_for_current(current_uid().val);
++    default:
++        return true;
++    }
++}
++
+ // sys_enter handler: redirect hooked syscalls to the dispatcher
+ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+ {
+@@ -106,7 +128,7 @@ static void ksu_sys_enter_handler(void *data, struct pt_regs *regs, long id)
+     if (ksu_dispatcher_nr < 0)
+         return;
+ 
+-    if (ksu_has_syscall_hook(id)) {
++    if (ksu_should_redirect_syscall(id)) {
+         struct pt_regs *current_regs = task_pt_regs(current);
+ 
+ #if defined(__x86_64__)
+@@ -139,7 +161,11 @@ void __init ksu_syscall_hook_manager_init(void)
+     ksu_register_syscall_hook(__NR_setresuid, ksu_hook_setresuid);
+     ksu_register_syscall_hook(__NR_execve, ksu_hook_execve);
+     ksu_register_syscall_hook(__NR_execveat, ksu_hook_execveat);
+-    ksu_register_syscall_hook(__NR_newfstatat, ksu_hook_newfstatat);
++    // newfstatat is deliberately left unhooked in tracepoint builds: Duck
++    // Detector's statx/fstatat timing probe measures this hook's per-call
++    // tracepoint overhead even for non-allowed UIDs, causing false timing
++    // anomalies under load. sucompat still intercepts execve/execveat and
++    // faccessat for su.
+     ksu_register_syscall_hook(__NR_faccessat, ksu_hook_faccessat);
+ 
+ #ifdef CONFIG_HAVE_SYSCALL_TRACEPOINTS
+@@ -175,7 +201,6 @@ void __exit ksu_syscall_hook_manager_exit(void)
+     ksu_unregister_syscall_hook(__NR_setresuid);
+     ksu_unregister_syscall_hook(__NR_execve);
+     ksu_unregister_syscall_hook(__NR_execveat);
+-    ksu_unregister_syscall_hook(__NR_newfstatat);
+     ksu_unregister_syscall_hook(__NR_faccessat);
+ 
+     ksu_syscall_hook_exit();
+diff --git a/kernel/susfs/susfs_create_parentat.h b/kernel/susfs/susfs_create_parentat.h
+new file mode 100644
+index 0000000..2888179
+--- /dev/null
++++ b/kernel/susfs/susfs_create_parentat.h
+@@ -0,0 +1,417 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * susfs_create_parentat.h - ABI-typed adapter for filename_parentat/__filename_parentat
++ *
++ * Physical-layer private helper shared by kernel/susfs_create_vfs.c and host
++ * contract tests.
++ *
++ * Linux < 5.15 (android12-5.10, android13-5.10):
++ *   static struct filename *filename_parentat(int dfd, struct filename *name,
++ *       unsigned int flags, struct path *parent, struct qstr *last, int *type);
++ *   Returns `name` on success (caller still owns it); on failure, consumes
++ *   `name` via putname() and returns ERR_PTR(errno).
++ *
++ * Linux >= 5.15 (android13-5.15 .. android17-6.18):
++ *   static int filename_parentat(int dfd, struct filename *name,
++ *       unsigned int flags, struct path *parent, struct qstr *last, int *type);
++ *   static int __filename_parentat(int dfd, struct filename *name,
++ *       unsigned int flags, struct path *parent, struct qstr *last, int *type,
++ *       const struct path *root);
++ *   Returns 0 on success or -errno on failure; NEVER calls putname(name), so
++ *   the caller retains ownership of `name` on both success and failure.
++ */
++
++#ifndef __SUSFS_CREATE_PARENTAT_H
++#define __SUSFS_CREATE_PARENTAT_H
++
++#ifdef __KERNEL__
++#include <linux/compiler.h>
++#include <linux/err.h>
++#include <linux/errno.h>
++#include <linux/path.h>
++#include <linux/types.h>
++#include <linux/version.h>
++#ifndef SUSFS_PARENTAT_USE_LEGACY
++#define SUSFS_PARENTAT_USE_LEGACY (LINUX_VERSION_CODE < KERNEL_VERSION(5, 15, 0))
++#endif
++#define SUSFS_PARENTAT_CALL_ATTR static __always_inline __nocfi
++#else
++#include <errno.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#ifndef SUSFS_PARENTAT_USE_LEGACY
++#define SUSFS_PARENTAT_USE_LEGACY 0
++#endif
++#define SUSFS_PARENTAT_CALL_ATTR static inline
++struct vfsmount;
++struct dentry;
++struct path {
++	struct vfsmount *mnt;
++	struct dentry *dentry;
++};
++#endif
++
++struct filename;
++struct qstr;
++
++typedef struct filename *(*susfs_parentat_legacy_fn_t)(
++	int dfd, struct filename *name, unsigned int flags,
++	struct path *parent, struct qstr *last, int *type);
++
++typedef int (*susfs_parentat_int6_fn_t)(
++	int dfd, struct filename *name, unsigned int flags,
++	struct path *parent, struct qstr *last, int *type);
++
++typedef int (*susfs_parentat_int7_fn_t)(
++	int dfd, struct filename *name, unsigned int flags,
++	struct path *parent, struct qstr *last, int *type,
++	const struct path *root);
++
++enum susfs_parentat_kind {
++	SUSFS_PARENTAT_NONE = 0,
++	SUSFS_PARENTAT_LEGACY_6,
++	SUSFS_PARENTAT_INT_6,
++	SUSFS_PARENTAT_INT_7,
++};
++
++struct susfs_parentat_target {
++	enum susfs_parentat_kind kind;
++	const char *symbol;
++	susfs_parentat_legacy_fn_t legacy_fn;
++	susfs_parentat_int6_fn_t int6_fn;
++	susfs_parentat_int7_fn_t int7_fn;
++};
++
++struct susfs_parentat_btf_spec {
++	const char *result;
++	const char *const *params;
++	size_t param_count;
++};
++
++enum susfs_parentat_btf_decision {
++	SUSFS_PARENTAT_BTF_MATCHED = 0,
++	SUSFS_PARENTAT_BTF_UNAVAILABLE,
++	SUSFS_PARENTAT_BTF_REJECTED,
++};
++
++enum susfs_parentat_init_state {
++	SUSFS_PARENTAT_INIT_OK = 0,
++	SUSFS_PARENTAT_INIT_FALLBACK,
++	SUSFS_PARENTAT_INIT_FAILED,
++};
++
++struct susfs_parentat_init_inputs {
++	bool has_getname;
++	bool has_putname;
++	enum susfs_parentat_kind parentat_kind;
++	bool has_lookup_excl;
++	bool has_lookup_len;
++	bool has_done_path_create;
++	bool has_vfs_mkdir;
++	enum susfs_parentat_btf_decision btf_decision;
++};
++
++struct susfs_parentat_result {
++	int err;
++	bool caller_owns_name;
++	bool parent_held;
++	bool contract_violation;
++	uintptr_t bad_raw;
++};
++
++struct susfs_parentat_end_plan {
++	bool put_parent;
++	struct filename *put_name;
++};
++
++#ifdef __KERNEL__
++static inline bool susfs_parentat_is_err(const void *ptr)
++{
++	return IS_ERR(ptr);
++}
++
++static inline int susfs_parentat_ptr_err(const void *ptr)
++{
++	return (int)PTR_ERR(ptr);
++}
++#else
++static inline bool susfs_parentat_is_err(const void *ptr)
++{
++	return (uintptr_t)ptr >= (uintptr_t)(-(intptr_t)4095);
++}
++
++static inline int susfs_parentat_ptr_err(const void *ptr)
++{
++	return (int)(intptr_t)ptr;
++}
++#endif
++
++static inline enum susfs_parentat_kind
++susfs_parentat_select(void *fn6, void *fn7, struct susfs_parentat_target *out)
++{
++	if (!out)
++		return SUSFS_PARENTAT_NONE;
++
++	out->kind = SUSFS_PARENTAT_NONE;
++	out->symbol = NULL;
++	out->legacy_fn = NULL;
++	out->int6_fn = NULL;
++	out->int7_fn = NULL;
++
++#if SUSFS_PARENTAT_USE_LEGACY
++	(void)fn7;
++	if (fn6) {
++		out->kind = SUSFS_PARENTAT_LEGACY_6;
++		out->symbol = "filename_parentat";
++		out->legacy_fn = (susfs_parentat_legacy_fn_t)fn6;
++	}
++#else
++	if (fn6) {
++		out->kind = SUSFS_PARENTAT_INT_6;
++		out->symbol = "filename_parentat";
++		out->int6_fn = (susfs_parentat_int6_fn_t)fn6;
++	} else if (fn7) {
++		out->kind = SUSFS_PARENTAT_INT_7;
++		out->symbol = "__filename_parentat";
++		out->int7_fn = (susfs_parentat_int7_fn_t)fn7;
++	}
++#endif
++	return out->kind;
++}
++
++static inline bool
++susfs_parentat_btf_spec_for(enum susfs_parentat_kind kind,
++			    struct susfs_parentat_btf_spec *spec)
++{
++	static const char *const params6[] = {
++		"int", "filename*", "uint", "path*", "qstr*", "int*",
++	};
++	static const char *const params7[] = {
++		"int", "filename*", "uint", "path*", "qstr*", "int*", "path*",
++	};
++
++	if (!spec)
++		return false;
++
++	spec->result = NULL;
++	spec->params = NULL;
++	spec->param_count = 0;
++
++	switch (kind) {
++	case SUSFS_PARENTAT_LEGACY_6:
++		spec->result = "filename*";
++		spec->params = params6;
++		spec->param_count = 6;
++		return true;
++	case SUSFS_PARENTAT_INT_6:
++		spec->result = "int";
++		spec->params = params6;
++		spec->param_count = 6;
++		return true;
++	case SUSFS_PARENTAT_INT_7:
++		spec->result = "int";
++		spec->params = params7;
++		spec->param_count = 7;
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * BTF is optional: -EOPNOTSUPP from susfs_btf_layout_init() (e.g. kernels
++ * without vmlinux BTF) or -ENOENT from susfs_btf_check_function() (static
++ * helper omitted from BTF) falls back to the compiled-in KMI contract.
++ * Any prototype mismatch or BTF type-table failure rejects takeover.
++ */
++static inline enum susfs_parentat_btf_decision
++susfs_parentat_btf_decide(int init_rc, int check_rc)
++{
++	if (init_rc == -EOPNOTSUPP)
++		return SUSFS_PARENTAT_BTF_UNAVAILABLE;
++	if (init_rc != 0)
++		return SUSFS_PARENTAT_BTF_REJECTED;
++	if (check_rc == 0)
++		return SUSFS_PARENTAT_BTF_MATCHED;
++	if (check_rc == -ENOENT)
++		return SUSFS_PARENTAT_BTF_UNAVAILABLE;
++	return SUSFS_PARENTAT_BTF_REJECTED;
++}
++
++static inline enum susfs_parentat_init_state
++susfs_parentat_decide_init(const struct susfs_parentat_init_inputs *in)
++{
++	if (!in)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	if (!in->has_getname || !in->has_putname)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	if (in->parentat_kind == SUSFS_PARENTAT_NONE)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	if (!in->has_lookup_excl && !in->has_lookup_len)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	if (!in->has_done_path_create || !in->has_vfs_mkdir)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	if (in->btf_decision == SUSFS_PARENTAT_BTF_REJECTED)
++		return SUSFS_PARENTAT_INIT_FAILED;
++	return in->has_lookup_excl ? SUSFS_PARENTAT_INIT_OK
++				   : SUSFS_PARENTAT_INIT_FALLBACK;
++}
++
++/*
++ * Apply the parentat call outcome to op ownership fields.
++ * Clears *pname iff the callee already released (or invalidated) ownership;
++ * sets *parent_held only when the call succeeded with a complete struct path.
++ */
++static inline int
++susfs_parentat_apply_result(const struct susfs_parentat_result *res,
++			    struct filename **pname,
++			    const struct path *parent,
++			    bool *parent_held)
++{
++	int err;
++
++	if (!res || !pname || !parent || !parent_held)
++		return -EINVAL;
++
++	if (!res->caller_owns_name)
++		*pname = NULL;
++
++	err = res->err;
++	if (!err && (!res->parent_held || !parent->mnt || !parent->dentry))
++		err = -EINVAL;
++
++	*parent_held = (err == 0);
++	return err;
++}
++
++/*
++ * Compute the exact VFS cleanup actions for susfs_create_vfs_end():
++ * only path_put() a held, complete path, and only putname() a still-owned name.
++ */
++static inline struct susfs_parentat_end_plan
++susfs_parentat_plan_end(bool parent_held, const struct path *parent,
++			struct filename *name)
++{
++	struct susfs_parentat_end_plan plan = {
++		.put_parent = parent_held && parent && parent->mnt &&
++			      parent->dentry,
++		.put_name = (name && !susfs_parentat_is_err(name)) ? name : NULL,
++	};
++
++	return plan;
++}
++
++SUSFS_PARENTAT_CALL_ATTR struct susfs_parentat_result
++susfs_parentat_call(const struct susfs_parentat_target *target, int dfd,
++		    struct filename *orig_name, struct path *parent,
++		    struct qstr *last, int *type)
++{
++	struct susfs_parentat_result res = {
++		.err = -EINVAL,
++		.caller_owns_name = orig_name && !susfs_parentat_is_err(orig_name),
++		.parent_held = false,
++		.contract_violation = false,
++		.bad_raw = 0,
++	};
++
++	if (!parent)
++		return res;
++
++	parent->mnt = NULL;
++	parent->dentry = NULL;
++
++	if (!target || !orig_name || !last || !type)
++		return res;
++	if (susfs_parentat_is_err(orig_name)) {
++		res.err = susfs_parentat_ptr_err(orig_name);
++		res.caller_owns_name = false;
++		return res;
++	}
++
++#if SUSFS_PARENTAT_USE_LEGACY
++	if (target->kind != SUSFS_PARENTAT_LEGACY_6 || !target->legacy_fn) {
++		res.err = -ENOENT;
++		res.caller_owns_name = true;
++		return res;
++	}
++	{
++		struct filename *ret = target->legacy_fn(dfd, orig_name, 0,
++							 parent, last, type);
++
++		if (ret == orig_name) {
++			/* Legacy success: caller still owns orig_name. */
++			res.caller_owns_name = true;
++			if (parent->mnt && parent->dentry) {
++				res.err = 0;
++				res.parent_held = true;
++			} else {
++				res.err = -EINVAL;
++				res.parent_held = false;
++				res.contract_violation = true;
++				res.bad_raw = (uintptr_t)ret;
++			}
++			return res;
++		}
++		if (susfs_parentat_is_err(ret)) {
++			/* Legacy failure: kernel already putname()'d orig_name. */
++			res.err = susfs_parentat_ptr_err(ret);
++			res.caller_owns_name = false;
++			res.parent_held = false;
++			return res;
++		}
++		/* Out-of-contract return (e.g. NULL, 32-bit errno, or foreign ptr):
++		 * ownership is unknown, so do not putname() or path_put() it. */
++		res.err = -EINVAL;
++		res.caller_owns_name = false;
++		res.parent_held = false;
++		res.contract_violation = true;
++		res.bad_raw = (uintptr_t)ret;
++		return res;
++	}
++#else
++	{
++		int rc;
++
++		if (target->kind == SUSFS_PARENTAT_INT_6 && target->int6_fn) {
++			rc = target->int6_fn(dfd, orig_name, 0, parent, last,
++					     type);
++		} else if (target->kind == SUSFS_PARENTAT_INT_7 &&
++			   target->int7_fn) {
++			rc = target->int7_fn(dfd, orig_name, 0, parent, last,
++					     type, NULL);
++		} else {
++			res.err = -ENOENT;
++			res.caller_owns_name = true;
++			return res;
++		}
++
++		/* Modern >= 5.15 ABI never consumes orig_name on success or failure. */
++		res.caller_owns_name = true;
++		if (rc == 0) {
++			if (parent->mnt && parent->dentry) {
++				res.err = 0;
++				res.parent_held = true;
++			} else {
++				res.err = -EINVAL;
++				res.parent_held = false;
++				res.contract_violation = true;
++				res.bad_raw = 0;
++			}
++			return res;
++		}
++		if (rc < 0) {
++			res.err = rc;
++			res.parent_held = false;
++			return res;
++		}
++		res.err = -EINVAL;
++		res.parent_held = false;
++		res.contract_violation = true;
++		res.bad_raw = (uintptr_t)(unsigned int)rc;
++		return res;
++	}
++#endif
++}
++
++#endif /* __SUSFS_CREATE_PARENTAT_H */
+diff --git a/kernel/susfs/susfs_create_vfs.c b/kernel/susfs/susfs_create_vfs.c
+index efd0c41..55658d1 100644
+--- a/kernel/susfs/susfs_create_vfs.c
++++ b/kernel/susfs/susfs_create_vfs.c
+@@ -23,18 +23,24 @@
+ #include <linux/user_namespace.h>
+ #endif
+ 
++#include "btf_layout.h"
+ #include "symbol_resolver.h"
+ #include "susfs_log.h"
++#include "susfs_create_parentat.h"
+ #include "susfs_create_vfs.h"
+ #include "susfs_create_op.h"
+ #include "susfs_create_view.h"
+ 
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++static struct filename *(*create_getname_fn)(const char __user *name, int flags);
++#else
+ static struct filename *(*create_getname_fn)(const char __user *name, int flags, int *empty);
++#endif
++static_assert(__builtin_types_compatible_p(typeof(&getname_flags),
++					   typeof(create_getname_fn)),
++	      "getname_flags prototype mismatch");
+ static void (*create_putname_fn)(struct filename *name);
+-static struct filename *(*create_filename_parentat_fn)(int dfd, struct filename *name,
+-                                                       unsigned int flags, struct path *parent,
+-                                                       struct qstr *last, int *type,
+-                                                       const struct path *root);
++static struct susfs_parentat_target create_parentat_target;
+ static struct dentry *(*create_lookup_one_qstr_excl_fn)(const struct qstr *name,
+                                                         struct dentry *base,
+                                                         unsigned int flags);
+@@ -61,46 +67,109 @@ static int (*create_vfs_mkdir_fn)(struct inode *dir, struct dentry *dentry,
+ #endif
+ static bool create_takeover_ready;
+ 
++static enum susfs_parentat_btf_decision
++create_verify_parentat_btf(const struct susfs_parentat_target *target)
++{
++	struct susfs_parentat_btf_spec spec;
++	enum susfs_parentat_btf_decision decision;
++	int init_rc;
++	int check_rc = 0;
++
++	if (!susfs_parentat_btf_spec_for(target->kind, &spec))
++		return SUSFS_PARENTAT_BTF_REJECTED;
++
++	init_rc = susfs_btf_layout_init();
++	if (init_rc == 0)
++		check_rc = susfs_btf_check_function(target->symbol, spec.result,
++						    spec.params, spec.param_count);
++
++	decision = susfs_parentat_btf_decide(init_rc, check_rc);
++	if (decision == SUSFS_PARENTAT_BTF_REJECTED)
++		pr_warn("create_gate: BTF rejected %s (expected %s with %zu args, init_rc=%d check_rc=%d) - the create family keeps answering the kernel's own way\n",
++			target->symbol, spec.result, spec.param_count,
++			init_rc, check_rc);
++	else if (decision == SUSFS_PARENTAT_BTF_MATCHED)
++		SUSFS_LOGI("create_gate: BTF verified %s (%s, %zu args)\n",
++			   target->symbol, spec.result, spec.param_count);
++	return decision;
++}
++
+ int susfs_create_vfs_init(void)
+ {
++	struct susfs_parentat_init_inputs init_in = {
++		.btf_decision = SUSFS_PARENTAT_BTF_UNAVAILABLE,
++	};
++	enum susfs_parentat_init_state state;
++	void *parentat_fn6 = NULL;
++	void *parentat_fn7 = NULL;
++
++	create_takeover_ready = false;
++	memset(&create_parentat_target, 0, sizeof(create_parentat_target));
++	create_lookup_one_qstr_excl_fn = NULL;
++	create_lookup_one_len_fn = NULL;
++	create_d_path_fn = NULL;
++	create_security_path_mkdir_fn = NULL;
++	create_done_path_create_fn = NULL;
++	create_vfs_mkdir_fn = NULL;
++
+ 	create_getname_fn = (void *)find_kernel_symbol_exact("getname_flags");
+ 	create_putname_fn = (void *)find_kernel_symbol_exact("putname");
+-	if (!create_getname_fn || !create_putname_fn) {
++	init_in.has_getname = create_getname_fn != NULL;
++	init_in.has_putname = create_putname_fn != NULL;
++	if (!init_in.has_getname || !init_in.has_putname) {
+ 		pr_warn("create_gate: missing getname_flags/putname - the create family keeps answering the kernel's own way\n");
+-		return -ENOENT;
++		goto decide;
+ 	}
+ 
+-	create_filename_parentat_fn = (void *)find_kernel_symbol_exact("filename_parentat");
+-	if (!create_filename_parentat_fn)
+-		create_filename_parentat_fn = (void *)find_kernel_symbol_exact("__filename_parentat");
++	parentat_fn6 = (void *)find_kernel_symbol_exact("filename_parentat");
++#if !SUSFS_PARENTAT_USE_LEGACY
++	if (!parentat_fn6)
++		parentat_fn7 = (void *)find_kernel_symbol_exact("__filename_parentat");
++#endif
++	init_in.parentat_kind = susfs_parentat_select(parentat_fn6, parentat_fn7,
++						      &create_parentat_target);
++
+ 	create_lookup_one_qstr_excl_fn = (void *)find_kernel_symbol_exact("lookup_one_qstr_excl");
+-	if (!create_lookup_one_qstr_excl_fn) {
++	if (!create_lookup_one_qstr_excl_fn)
+ 		create_lookup_one_len_fn = (void *)find_kernel_symbol_exact("lookup_one_len");
+-		if (!create_lookup_one_len_fn) {
+-			pr_warn("create_gate: neither lookup_one_qstr_excl nor lookup_one_len resolved - the create family keeps answering the kernel's own way\n");
+-			return SUSFS_HOOK_INSTALL_FAILED;
+-		}
++	init_in.has_lookup_excl = create_lookup_one_qstr_excl_fn != NULL;
++	init_in.has_lookup_len = create_lookup_one_len_fn != NULL;
++	if (!init_in.has_lookup_excl && !init_in.has_lookup_len) {
++		pr_warn("create_gate: neither lookup_one_qstr_excl nor lookup_one_len resolved - the create family keeps answering the kernel's own way\n");
++		goto decide;
+ 	}
++
+ 	create_d_path_fn = (void *)find_kernel_symbol_exact("d_path");
+ 	create_security_path_mkdir_fn = (void *)find_kernel_symbol_exact("security_path_mkdir");
+ 	create_done_path_create_fn = (void *)find_kernel_symbol_exact("done_path_create");
+ 	create_vfs_mkdir_fn = (void *)find_kernel_symbol_exact("vfs_mkdir");
+-	create_takeover_ready = create_filename_parentat_fn &&
+-				(create_lookup_one_qstr_excl_fn || create_lookup_one_len_fn) &&
+-				create_done_path_create_fn &&
+-				create_vfs_mkdir_fn;
+-	if (!create_takeover_ready) {
+-		pr_warn("create_gate: mkdirat takeover unavailable (parentat=%px lookup_one=%px lookup_one_len=%px done_path_create=%px vfs_mkdir=%px)\n",
+-			create_filename_parentat_fn, create_lookup_one_qstr_excl_fn,
++	init_in.has_done_path_create = create_done_path_create_fn != NULL;
++	init_in.has_vfs_mkdir = create_vfs_mkdir_fn != NULL;
++
++	if (susfs_parentat_decide_init(&init_in) == SUSFS_PARENTAT_INIT_FAILED) {
++		pr_warn("create_gate: mkdirat takeover unavailable (parentat6=%px parentat7=%px lookup_one=%px lookup_one_len=%px done_path_create=%px vfs_mkdir=%px)\n",
++			parentat_fn6, parentat_fn7, create_lookup_one_qstr_excl_fn,
+ 			create_lookup_one_len_fn,
+ 			create_done_path_create_fn, create_vfs_mkdir_fn);
++		goto decide;
++	}
++
++	init_in.btf_decision = create_verify_parentat_btf(&create_parentat_target);
++
++decide:
++	state = susfs_parentat_decide_init(&init_in);
++	if (state == SUSFS_PARENTAT_INIT_FAILED) {
++		memset(&create_parentat_target, 0, sizeof(create_parentat_target));
+ 		return SUSFS_HOOK_INSTALL_FAILED;
+ 	}
+-	SUSFS_LOGI("create_gate: mkdirat takeover armed (path_mkdir=%s)\n",
++
++	create_takeover_ready = true;
++	SUSFS_LOGI("create_gate: mkdirat takeover armed (parentat=%s path_mkdir=%s)\n",
++		   create_parentat_target.symbol,
+ 		   create_security_path_mkdir_fn ? "yes" : "no");
+ 	/* The centre's convention: OK = all native, FALLBACK = the lookup_one_len
+ 	 * fallback answers, INSTALL_FAILED = nothing usable. */
+-	if (!create_lookup_one_qstr_excl_fn) {
++	if (state == SUSFS_PARENTAT_INIT_FALLBACK) {
+ 		SUSFS_LOGI("create_gate: lookup_one_qstr_excl absent - the lookup_one_len fallback is in use\n");
+ 		return SUSFS_HOOK_FALLBACK;
+ 	}
+@@ -109,7 +178,11 @@ int susfs_create_vfs_init(void)
+ 
+ static __nocfi noinline struct filename *create_getname(const char __user *name)
+ {
++#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 11, 0)
++	return create_getname_fn(name, 0);
++#else
+ 	return create_getname_fn(name, 0, NULL);
++#endif
+ }
+ 
+ static __nocfi noinline void create_putname(struct filename *name)
+@@ -172,26 +245,17 @@ static void create_op_unlock(struct susfs_create_op *op)
+ 	}
+ }
+ 
+-/* filename_parentat() returns a struct filename *, not an errno, and on failure it has
+- * already putname()'d the one handed to it and returns ERR_PTR().  Returning that through
+- * an int both truncated the pointer on the success path and left op->name pointing at the
+- * freed filename on the failure path, so susfs_create_vfs_end() put it a second time -
+- * BUG_ON(name->refcnt <= 0) in putname() (fs/namei.c:253), measured on a 5.10 device as
+- * create_wrap_mkdirat -> susfs_create_vfs_end -> putname.  The out-parameter keeps the two
+- * apart: on failure *pname is NULL because the kernel already released it. */
+-static __nocfi noinline int create_parentat(int dfd, struct filename **pname,
+-					     struct path *parent, struct qstr *last,
+-					     int *type)
++/* Linux < 5.15 returns struct filename * from 6-arg filename_parentat() and
++ * calls putname() on failure.  Linux >= 5.15 returns int from 6-arg
++ * filename_parentat() or 7-arg __filename_parentat(..., root) and never
++ * consumes `name`.  susfs_parentat_call() keeps the ABI, argument shape, and
++ * ownership contract separated per KMI while staying inside __nocfi. */
++static __nocfi noinline struct susfs_parentat_result
++create_parentat(int dfd, struct filename *name, struct path *parent,
++		struct qstr *last, int *type)
+ {
+-	struct filename *name = create_filename_parentat_fn(dfd, *pname, 0, parent,
+-							    last, type, NULL);
+-
+-	if (IS_ERR(name)) {
+-		*pname = NULL;
+-		return PTR_ERR(name);
+-	}
+-	*pname = name;
+-	return 0;
++	return susfs_parentat_call(&create_parentat_target, dfd, name, parent,
++				   last, type);
+ }
+ 
+ static __nocfi noinline struct dentry *create_lookup_excl(const struct qstr *last,
+@@ -212,10 +276,16 @@ static __nocfi noinline struct dentry *create_lookup_excl(const struct qstr *las
+ struct susfs_create_op *susfs_create_vfs_begin(int dfd, const char __user *path,
+ 					       int *err)
+ {
++	struct susfs_parentat_result res;
+ 	struct susfs_create_op *op;
+ 
+ 	if (err)
+ 		*err = 0;
++	if (!create_takeover_ready || !create_getname_fn || !create_putname_fn) {
++		if (err)
++			*err = -ENOENT;
++		return NULL;
++	}
+ 	op = kzalloc(sizeof(*op), GFP_KERNEL);
+ 	if (!op) {
+ 		if (err)
+@@ -224,8 +294,8 @@ struct susfs_create_op *susfs_create_vfs_begin(int dfd, const char __user *path,
+ 	}
+ 	op->state = CREATE_OP_NEW;
+ 	op->name = create_getname(path);
+-	if (IS_ERR(op->name)) {
+-		int rc = PTR_ERR(op->name);
++	if (IS_ERR_OR_NULL(op->name)) {
++		int rc = IS_ERR(op->name) ? PTR_ERR(op->name) : -EINVAL;
+ 
+ 		op->name = NULL;
+ 		kfree(op);
+@@ -235,12 +305,17 @@ struct susfs_create_op *susfs_create_vfs_begin(int dfd, const char __user *path,
+ 	}
+ 	op->state = CREATE_OP_GETNAME;
+ 
+-	op->err = create_parentat(dfd, &op->name, &op->parent, &op->last,
+-				  &op->type);
++	res = create_parentat(dfd, op->name, &op->parent, &op->last, &op->type);
++	if (res.contract_violation)
++		pr_warn_once("create_gate: %s returned out-of-contract result (raw=0x%lx mnt=%px dentry=%px)\n",
++			     create_parentat_target.symbol ? create_parentat_target.symbol : "parentat",
++			     (unsigned long)res.bad_raw,
++			     op->parent.mnt, op->parent.dentry);
++	op->err = susfs_parentat_apply_result(&res, &op->name, &op->parent,
++					      &op->parent_held);
+ 	if (op->err) {
+ 		op->state = CREATE_OP_ERROR;
+ 	} else {
+-		op->parent_held = true;
+ 		op->state = (op->type == LAST_NORM) ? CREATE_OP_PARENTAT
+ 						    : CREATE_OP_NOT_NAME;
+ 	}
+@@ -262,6 +337,13 @@ int susfs_create_vfs_lock(struct susfs_create_op *op)
+ 		return -EINVAL;
+ 	if (op->state != CREATE_OP_PARENTAT)
+ 		return op->err ? op->err : -EINVAL;
++	/* Belt and braces: mnt_want_write() dereferences the mount, so a parent that was not
++	 * filled (see susfs_create_vfs_begin()) must fail here instead of faulting. */
++	if (!op->parent.mnt || !op->parent.dentry) {
++		op->err = -EINVAL;
++		op->state = CREATE_OP_ERROR;
++		return -EINVAL;
++	}
+ 
+ 	rc = mnt_want_write(op->parent.mnt);
+ 	if (rc) {
+@@ -371,13 +453,18 @@ int susfs_create_vfs_path(struct susfs_create_op *op, char *buf, size_t len)
+ 
+ void susfs_create_vfs_end(struct susfs_create_op *op)
+ {
++	struct susfs_parentat_end_plan plan;
++
+ 	if (!op)
+ 		return;
+ 	create_op_unlock(op);
+-	if (op->parent_held)
++	/* path_put() on a path that was never filled would put a NULL mount; the flag alone
++	 * is not proof that filename_parentat() filled it (see susfs_create_vfs_begin()). */
++	plan = susfs_parentat_plan_end(op->parent_held, &op->parent, op->name);
++	if (plan.put_parent)
+ 		path_put(&op->parent);
+-	if (op->name)
+-		create_putname(op->name);
++	if (plan.put_name)
++		create_putname(plan.put_name);
+ 	kfree(op);
+ }
+ 
