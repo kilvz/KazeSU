@@ -101,6 +101,56 @@ index c11eb9d..0c18329 100644
      ksu_unregister_syscall_hook(__NR_faccessat);
  
      ksu_syscall_hook_exit();
+diff --git a/kernel/manager/throne_tracker.c b/kernel/manager/throne_tracker.c
+index 5a44644..7d2b0da 100644
+--- a/kernel/manager/throne_tracker.c
++++ b/kernel/manager/throne_tracker.c
+@@ -39,18 +39,14 @@ bool ksu_signature_manager_contains(uid_t uid)
+ {
+     uid_t appid = uid % KSU_PER_USER_RANGE;
+     unsigned int i;
+-    bool found = false;
++    /* Lockless read: called on hot sucompat paths for every app UID. */
++    unsigned int count = smp_load_acquire(&signature_manager_registered);
+ 
+-    spin_lock(&signature_manager_lock);
+-    for (i = 0; i < signature_manager_registered; ++i) {
+-        if (signature_manager_appids[i] == appid) {
+-            found = true;
+-            break;
+-        }
++    for (i = 0; i < count; ++i) {
++        if (READ_ONCE(signature_manager_appids[i]) == appid)
++            return true;
+     }
+-    spin_unlock(&signature_manager_lock);
+-
+-    return found;
++    return false;
+ }
+ 
+ void ksu_signature_manager_register(uid_t appid)
+@@ -65,7 +61,10 @@ void ksu_signature_manager_register(uid_t appid)
+         }
+     }
+     if (signature_manager_registered < KSU_MAX_SIGNATURE_MANAGERS) {
+-        signature_manager_appids[signature_manager_registered++] = appid;
++        unsigned int idx = signature_manager_registered;
++
++        WRITE_ONCE(signature_manager_appids[idx], appid);
++        smp_store_release(&signature_manager_registered, idx + 1);
+         spin_unlock(&signature_manager_lock);
+         pr_info("signature manager registered: appid=%u\n", appid);
+         return;
+@@ -77,7 +76,7 @@ void ksu_signature_manager_register(uid_t appid)
+ void ksu_signature_manager_clear(void)
+ {
+     spin_lock(&signature_manager_lock);
+-    signature_manager_registered = 0;
++    smp_store_release(&signature_manager_registered, 0);
+     spin_unlock(&signature_manager_lock);
+ }
+ 
 diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
 index 9840211..de5aa98 100644
 --- a/kernel/policy/allowlist.c
